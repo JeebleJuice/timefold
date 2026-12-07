@@ -38,6 +38,16 @@ struct FileChange {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileDiff {
+    patch: String,
+    additions: usize,
+    deletions: usize,
+    binary: bool,
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum ChangeKind { Added, Modified, Deleted, Renamed }
 
@@ -117,10 +127,123 @@ fn analyze_repository(path: String) -> Result<RepositoryAnalysis, String> {
     })
 }
 
+fn valid_commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_repo_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4_096
+        && !value.chars().any(|character| character == '\0' || character.is_control())
+        && !Path::new(value).is_absolute()
+        && Path::new(value).components().all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn load_file_diff(
+    repo: &Path,
+    commit: &str,
+    path: &str,
+    previous_path: Option<&str>,
+    base: Option<&str>,
+) -> Result<FileDiff, String> {
+    if !valid_commit_id(commit) || base.is_some_and(|value| !valid_commit_id(value)) {
+        return Err("The requested commit is not valid.".into());
+    }
+    if !valid_repo_path(path) || previous_path.is_some_and(|value| !valid_repo_path(value)) {
+        return Err("The requested file path is not valid.".into());
+    }
+
+    let commit_object = format!("{commit}^{{commit}}");
+    git(repo, &["cat-file", "-e", &commit_object])
+        .map_err(|_| "That commit does not exist in this repository.".to_string())?;
+
+    let mut arguments = if let Some(base) = base {
+        if base == commit {
+            return Err("Choose two different commits to compare.".into());
+        }
+        let base_object = format!("{base}^{{commit}}");
+        git(repo, &["cat-file", "-e", &base_object])
+            .map_err(|_| "The comparison base does not exist in this repository.".to_string())?;
+        git(repo, &["merge-base", "--is-ancestor", base, commit])
+            .map_err(|_| "The comparison points are not on the same line of history.".to_string())?;
+        vec!["diff".to_owned(), "--find-renames".to_owned(), "--unified=4".to_owned(),
+            "--no-ext-diff".to_owned(), "--no-color".to_owned(), base.to_owned(), commit.to_owned()]
+    } else {
+        vec!["show".to_owned(), "--format=".to_owned(), "--find-renames".to_owned(),
+            "--unified=4".to_owned(), "--no-ext-diff".to_owned(), "--no-color".to_owned(), commit.to_owned()]
+    };
+    arguments.push("--".to_owned());
+    if let Some(previous_path) = previous_path.filter(|value| *value != path) {
+        arguments.push(previous_path.to_owned());
+    }
+    arguments.push(path.to_owned());
+    let references: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let mut patch = git(repo, &references)?;
+    let additions = patch.lines().filter(|line| line.starts_with('+') && !line.starts_with("+++")).count();
+    let deletions = patch.lines().filter(|line| line.starts_with('-') && !line.starts_with("---")).count();
+    let binary = patch.contains("Binary files ") || patch.contains("GIT binary patch");
+    const MAX_PATCH_BYTES: usize = 768 * 1_024;
+    let truncated = patch.len() > MAX_PATCH_BYTES;
+    if truncated {
+        let mut boundary = MAX_PATCH_BYTES;
+        while !patch.is_char_boundary(boundary) { boundary -= 1; }
+        patch.truncate(boundary);
+        patch.push_str("\n\n[Diff truncated by Timefold]\n");
+    }
+    Ok(FileDiff { patch, additions, deletions, binary, truncated })
+}
+
+#[tauri::command]
+async fn read_file_diff(
+    repository: String,
+    commit: String,
+    path: String,
+    previous_path: Option<String>,
+    base: Option<String>,
+) -> Result<FileDiff, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = repository_root(&repository)?;
+        load_file_diff(&root, &commit, &path, previous_path.as_deref(), base.as_deref())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn release_launcher_args(repo: &Path, base: &str, head: &str) -> Result<Vec<std::ffi::OsString>, String> {
+    if !valid_commit_id(base) || !valid_commit_id(head) || base == head {
+        return Err("Choose two different Git commits first.".into());
+    }
+    git(repo, &["merge-base", "--is-ancestor", base, head])
+        .map_err(|_| "Choose a range on the same line of Git history.".to_string())?;
+    Ok(vec!["--release-range".into(), repo.as_os_str().to_owned(), base.into(), head.into()])
+}
+
+#[tauri::command]
+async fn open_stage_release(path: String, base: String, head: String, comparison: serde_json::Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = repository_root(&path)?;
+        let mut args = release_launcher_args(&root, &base, &head)?;
+        let comparison = comparison.to_string();
+        if comparison.len() > 16_384 {
+            return Err("The file comparison is too large to hand off.".into());
+        }
+        args.extend(["--timefold-comparison".into(), comparison.into()]);
+        let launcher = std::env::var_os("HOME").map(PathBuf::from)
+            .map(|home| home.join("Programs/Stage.AppImage"))
+            .filter(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("stage"));
+        let mut child = Command::new(launcher).args(args)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).spawn()
+            .map_err(|_| "Could not open Stage. Install Stage with Release notes first.".to_string())?;
+        std::thread::spawn(move || { let _ = child.wait(); });
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![analyze_repository])
+        .invoke_handler(tauri::generate_handler![analyze_repository, open_stage_release, read_file_diff])
         .run(tauri::generate_context!())
         .expect("error while running Timefold");
 }
@@ -128,6 +251,65 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_repository(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "timefold-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        git(&directory, &["init"]).unwrap();
+        git(&directory, &["config", "user.name", "Timefold test"]).unwrap();
+        git(&directory, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&directory, &["config", "commit.gpgSign", "false"]).unwrap();
+        directory
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn handoff_rejects_malformed_and_non_ancestor_ids() {
+        let cleanup = Cleanup(test_repository("range"));
+        let repository = cleanup.0.as_path();
+        git(repository, &["commit", "--allow-empty", "-m", "Base"]).unwrap();
+        git(repository, &["commit", "--allow-empty", "-m", "Head"]).unwrap();
+        let head = git(repository, &["rev-parse", "HEAD"]).unwrap();
+        let base = git(repository, &["rev-parse", "HEAD^"]).unwrap();
+        let args = release_launcher_args(repository, base.trim(), head.trim()).unwrap();
+        assert_eq!(args[0], "--release-range");
+        assert_eq!(args[1], repository.as_os_str());
+        assert_eq!(args[2], base.trim());
+        assert_eq!(args[3], head.trim());
+        assert!(release_launcher_args(repository, head.trim(), base.trim()).is_err());
+        assert!(release_launcher_args(repository, "--help", head.trim()).is_err());
+    }
+
+    #[test]
+    fn reads_actual_file_changes_for_a_commit_and_range() {
+        let cleanup = Cleanup(test_repository("diff"));
+        let repository = cleanup.0.as_path();
+        std::fs::write(repository.join("story.txt"), "first line\nold line\n").unwrap();
+        git(repository, &["add", "story.txt"]).unwrap();
+        git(repository, &["commit", "-m", "Add story"]).unwrap();
+        let base = git(repository, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repository.join("story.txt"), "first line\nnew line\nextra line\n").unwrap();
+        git(repository, &["add", "story.txt"]).unwrap();
+        git(repository, &["commit", "-m", "Revise story"]).unwrap();
+        let head = git(repository, &["rev-parse", "HEAD"]).unwrap();
+
+        let commit_diff = load_file_diff(repository, head.trim(), "story.txt", None, None).unwrap();
+        assert!(commit_diff.patch.contains("-old line"));
+        assert!(commit_diff.patch.contains("+new line"));
+        assert_eq!((commit_diff.additions, commit_diff.deletions), (2, 1));
+
+        let range_diff = load_file_diff(repository, head.trim(), "story.txt", None, Some(base.trim())).unwrap();
+        assert_eq!(range_diff.patch, commit_diff.patch);
+        assert!(load_file_diff(repository, head.trim(), "../secret", None, None).is_err());
+    }
 
     #[test]
     fn parses_rename_records() {

@@ -21,7 +21,8 @@
     "security": { "csp": null }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["rpm", "appimage"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -30,6 +31,7 @@
       "icons/icon.ico"
     ],
     "category": "DeveloperTool",
-    "shortDescription": "Explore how a Git repository changed over time"
+    "shortDescription": "Explore how a Git repository changed over time",
+    "longDescription": "Investigate a local Git repository through a stable file map, commit timeline, structural comparisons, and module co-change relationships."
   }
 }

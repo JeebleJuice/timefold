@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Timefold
+Comment=Explore Git history and compare commit ranges
+Exec=@APPIMAGE@
+Icon=timefold
+Terminal=false
+Categories=Development;RevisionControl;
+StartupNotify=true
